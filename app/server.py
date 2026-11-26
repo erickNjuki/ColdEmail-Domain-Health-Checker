@@ -7,11 +7,19 @@ checker.run_full_check. No business logic lives here.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import asdict
 
 from flask import Flask, jsonify, render_template, request
 
 from app.checker import run_full_check
+
+# Logs go to stderr, which Vercel captures in the project's Logs tab.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 
@@ -28,9 +36,15 @@ def api_check():
     selector = (payload.get("selector") or "").strip() or None
 
     if not domain:
+        logger.info("Rejected /api/check request with no domain")
         return jsonify({"error": "domain is required"}), 400
 
-    report = run_full_check(domain, dkim_selector=selector)
+    try:
+        report = run_full_check(domain, dkim_selector=selector)
+    except Exception:
+        # logger.exception records the full traceback.
+        logger.exception("Check failed for domain=%s selector=%s", domain, selector)
+        return jsonify({"error": "internal error running checks"}), 500
 
     return jsonify(
         {

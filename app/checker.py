@@ -8,14 +8,24 @@ is written once and tested once.
 
 from __future__ import annotations
 
+import logging
 import re
 import socket
 from dataclasses import dataclass, field
 
+import dns.exception
 import dns.resolver
 import dns.reversename
 
+logger = logging.getLogger(__name__)
+
 DNS_TIMEOUT_SECONDS = 5.0
+
+# "The record doesn't exist" is a normal answer and only worth a debug line.
+# "We couldn't get an answer" (timeout, dead nameservers) is a real failure:
+# the check result may be wrong, so it is logged as a warning.
+NO_RECORD_ERRORS = (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer)
+LOOKUP_FAILURE_ERRORS = (dns.resolver.NoNameservers, dns.exception.Timeout)
 
 # Common DKIM selectors to probe when the caller doesn't supply one.
 # DKIM has no discovery mechanism: the selector lives in the signed
@@ -81,7 +91,11 @@ def _resolver() -> dns.resolver.Resolver:
 def _query_txt(resolver: dns.resolver.Resolver, name: str) -> list[str]:
     try:
         answers = resolver.resolve(name, "TXT")
-    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.NoNameservers, dns.exception.Timeout):
+    except NO_RECORD_ERRORS as e:
+        logger.debug("No TXT record at %s: %s", name, e)
+        return []
+    except LOOKUP_FAILURE_ERRORS as e:
+        logger.warning("TXT lookup failed for %s: %s", name, e)
         return []
     records = []
     for rdata in answers:
@@ -178,7 +192,11 @@ def check_mx(domain: str, resolver: dns.resolver.Resolver | None = None) -> Chec
     resolver = resolver or _resolver()
     try:
         answers = resolver.resolve(domain, "MX")
-    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.NoNameservers, dns.exception.Timeout):
+    except NO_RECORD_ERRORS as e:
+        logger.debug("No MX record for %s: %s", domain, e)
+        return CheckResult(False, "No MX records found. This domain cannot receive mail.")
+    except LOOKUP_FAILURE_ERRORS as e:
+        logger.warning("MX lookup failed for %s: %s", domain, e)
         return CheckResult(False, "No MX records found. This domain cannot receive mail.")
 
     hosts = sorted((str(r.exchange).rstrip("."), r.preference) for r in answers)
@@ -189,7 +207,11 @@ def check_mx(domain: str, resolver: dns.resolver.Resolver | None = None) -> Chec
 def _resolve_mx_ips(domain: str, resolver: dns.resolver.Resolver) -> list[str]:
     try:
         mx_answers = resolver.resolve(domain, "MX")
-    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.NoNameservers, dns.exception.Timeout):
+    except NO_RECORD_ERRORS as e:
+        logger.debug("No MX record for %s (blacklist check): %s", domain, e)
+        return []
+    except LOOKUP_FAILURE_ERRORS as e:
+        logger.warning("MX lookup failed for %s (blacklist check): %s", domain, e)
         return []
 
     ips: list[str] = []
@@ -197,7 +219,8 @@ def _resolve_mx_ips(domain: str, resolver: dns.resolver.Resolver) -> list[str]:
         host = str(rdata.exchange).rstrip(".")
         try:
             ips.append(socket.gethostbyname(host))
-        except socket.gaierror:
+        except socket.gaierror as e:
+            logger.warning("Could not resolve MX host %s for %s: %s", host, domain, e)
             continue
     return ips
 
@@ -218,8 +241,14 @@ def check_blacklist(domain: str, resolver: dns.resolver.Resolver | None = None) 
             query = f"{reversed_ip}.{zone}"
             try:
                 resolver.resolve(query, "A")
+                logger.info("%s (MX of %s) is listed on %s", ip, domain, zone)
                 listed_on.append(f"{ip} on {zone}")
-            except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.NoNameservers, dns.exception.Timeout):
+            except NO_RECORD_ERRORS:
+                # NXDOMAIN from a DNSBL means "not listed", the normal case.
+                continue
+            except LOOKUP_FAILURE_ERRORS as e:
+                # Counted as "not listed", so a timeout here can hide a real listing.
+                logger.warning("DNSBL query %s failed, treating as not listed: %s", query, e)
                 continue
 
     if listed_on:
@@ -237,6 +266,7 @@ def check_blacklist(domain: str, resolver: dns.resolver.Resolver | None = None) 
 def run_full_check(domain: str, dkim_selector: str | None = None) -> DomainReport:
     domain = domain.strip().lower().rstrip(".")
     resolver = _resolver()
+    logger.info("Running full check for %s (dkim selector: %s)", domain, dkim_selector or "auto")
 
     return DomainReport(
         domain=domain,
