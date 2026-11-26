@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cold Email Domain Health Checker</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <main>
+    <h1>Domain Health Checker</h1>
+    <p class="subtitle">
+      SPF, DKIM, DMARC, MX, and blacklist status for a cold-email sending domain.
+    </p>
+
+    <form id="check-form">
+      <input
+        type="text"
+        id="domain-input"
+        placeholder="e.g. mail.yourdomain.com"
+        autocomplete="off"
+        required
+      />
+      <input
+        type="text"
+        id="selector-input"
+        placeholder="DKIM selector (optional)"
+        autocomplete="off"
+      />
+      <button type="submit">Check</button>
+    </form>
+
+    <div id="status"></div>
+    <div id="report" class="hidden">
+      <div class="score-row">
+        <div id="score-circle" class="score-circle">
+          <span id="score-value">--</span>
+        </div>
+        <div>
+          <h2 id="report-domain"></h2>
+          <p id="report-grade"></p>
+        </div>
+      </div>
+
+      <div id="checks"></div>
+    </div>
+  </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log
+
+# Auto-added by Claude session notes
+.claude/session-notes/
