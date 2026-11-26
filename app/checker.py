@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import logging
 import re
-import socket
 from dataclasses import dataclass, field
 
 import dns.exception
@@ -188,78 +187,148 @@ def check_dkim(
     )
 
 
-def check_mx(domain: str, resolver: dns.resolver.Resolver | None = None) -> CheckResult:
-    resolver = resolver or _resolver()
+def _mx_hosts(domain: str, resolver: dns.resolver.Resolver, purpose: str) -> list[tuple[str, int]]:
+    """Return (host, preference) pairs sorted by preference, or [] if none.
+
+    A null MX (RFC 7505, exchange ".") comes back as host "" so callers can
+    tell "this domain explicitly accepts no mail" apart from "no MX at all".
+    """
     try:
         answers = resolver.resolve(domain, "MX")
     except NO_RECORD_ERRORS as e:
-        logger.debug("No MX record for %s: %s", domain, e)
-        return CheckResult(False, "No MX records found. This domain cannot receive mail.")
+        logger.debug("No MX record for %s (%s): %s", domain, purpose, e)
+        return []
     except LOOKUP_FAILURE_ERRORS as e:
-        logger.warning("MX lookup failed for %s: %s", domain, e)
-        return CheckResult(False, "No MX records found. This domain cannot receive mail.")
+        logger.warning("MX lookup failed for %s (%s): %s", domain, purpose, e)
+        return []
+    return sorted(
+        ((str(r.exchange).rstrip("."), r.preference) for r in answers),
+        key=lambda hp: (hp[1], hp[0]),
+    )
 
-    hosts = sorted((str(r.exchange).rstrip("."), r.preference) for r in answers)
+
+def _is_null_mx(hosts: list[tuple[str, int]]) -> bool:
+    return bool(hosts) and all(host == "" for host, _ in hosts)
+
+
+NULL_MX_DETAIL = (
+    "Domain publishes a null MX record (RFC 7505): it explicitly accepts no mail, "
+    "so replies to cold email sent from it will bounce."
+)
+
+
+def check_mx(domain: str, resolver: dns.resolver.Resolver | None = None) -> CheckResult:
+    resolver = resolver or _resolver()
+    hosts = _mx_hosts(domain, resolver, "MX check")
+
+    if not hosts:
+        return CheckResult(False, "No MX records found. This domain cannot receive mail.")
+    if _is_null_mx(hosts):
+        return CheckResult(False, NULL_MX_DETAIL, raw=".")
+
+    hosts = [(host, pref) for host, pref in hosts if host]
     summary = ", ".join(f"{host} (pref {pref})" for host, pref in hosts)
     return CheckResult(True, f"{len(hosts)} MX record(s) found: {summary}.", raw=summary)
 
 
-def _resolve_mx_ips(domain: str, resolver: dns.resolver.Resolver) -> list[str]:
+def _resolve_ips(host: str, resolver: dns.resolver.Resolver) -> list[str]:
     try:
-        mx_answers = resolver.resolve(domain, "MX")
+        answers = resolver.resolve(host, "A")
     except NO_RECORD_ERRORS as e:
-        logger.debug("No MX record for %s (blacklist check): %s", domain, e)
+        logger.warning("MX host %s has no A record: %s", host, e)
         return []
     except LOOKUP_FAILURE_ERRORS as e:
-        logger.warning("MX lookup failed for %s (blacklist check): %s", domain, e)
+        logger.warning("A lookup failed for MX host %s: %s", host, e)
         return []
+    return [r.address for r in answers]
 
-    ips: list[str] = []
-    for rdata in mx_answers:
-        host = str(rdata.exchange).rstrip(".")
-        try:
-            ips.append(socket.gethostbyname(host))
-        except socket.gaierror as e:
-            logger.warning("Could not resolve MX host %s for %s: %s", host, domain, e)
-            continue
-    return ips
+
+# A DNSBL "listed" answer is 127.0.0.x with x >= 2. Spamhaus also answers
+# in 127.255.255.0/24 when it refuses a query, most often because it came
+# through a public resolver (8.8.8.8, 1.1.1.1, most cloud hosts). Those are
+# errors, not listings: counting them as listings was the original bug.
+DNSBL_ERROR_CODES = {
+    "127.255.255.252": "query rejected as malformed",
+    "127.255.255.254": "query refused because it came through a public DNS resolver",
+    "127.255.255.255": "query refused for exceeding the rate limit",
+}
+
+
+def _interpret_dnsbl_answer(addresses: list[str]) -> tuple[bool, str | None]:
+    """Return (listed, error). error is set when the zone answered but refused."""
+    for address in addresses:
+        octets = address.split(".")
+        if len(octets) == 4 and octets[:3] == ["127", "0", "0"] and int(octets[3]) >= 2:
+            return True, None
+    first = addresses[0] if addresses else "empty answer"
+    return False, DNSBL_ERROR_CODES.get(first, f"unexpected response {first}")
 
 
 def check_blacklist(domain: str, resolver: dns.resolver.Resolver | None = None) -> CheckResult:
     resolver = resolver or _resolver()
-    ips = _resolve_mx_ips(domain, resolver)
+    hosts = _mx_hosts(domain, resolver, "blacklist check")
+
+    if _is_null_mx(hosts):
+        return CheckResult(False, f"No mail servers to check. {NULL_MX_DETAIL}")
+
+    ips: list[str] = []
+    for host, _ in hosts:
+        if not host:
+            continue
+        for ip in _resolve_ips(host, resolver):
+            if ip not in ips:
+                ips.append(ip)
 
     if not ips:
         return CheckResult(False, "Could not resolve mail server IPs to check against blacklists.")
 
     listed_on: list[str] = []
-    checked_pairs = 0
+    unchecked: dict[str, str] = {}  # zone -> reason it could not be checked
+    answered_zones: set[str] = set()
     for ip in ips:
         reversed_ip = ".".join(reversed(ip.split(".")))
         for zone in DNSBL_ZONES:
-            checked_pairs += 1
             query = f"{reversed_ip}.{zone}"
             try:
-                resolver.resolve(query, "A")
-                logger.info("%s (MX of %s) is listed on %s", ip, domain, zone)
-                listed_on.append(f"{ip} on {zone}")
+                answers = resolver.resolve(query, "A")
             except NO_RECORD_ERRORS:
                 # NXDOMAIN from a DNSBL means "not listed", the normal case.
+                answered_zones.add(zone)
                 continue
             except LOOKUP_FAILURE_ERRORS as e:
-                # Counted as "not listed", so a timeout here can hide a real listing.
-                logger.warning("DNSBL query %s failed, treating as not listed: %s", query, e)
+                logger.warning("DNSBL query %s failed: %s", query, e)
+                unchecked.setdefault(zone, "lookup timed out or nameservers failed")
                 continue
+
+            listed, error = _interpret_dnsbl_answer([r.address for r in answers])
+            if listed:
+                logger.info("%s (MX of %s) is listed on %s", ip, domain, zone)
+                answered_zones.add(zone)
+                listed_on.append(f"{ip} on {zone}")
+            else:
+                logger.warning("DNSBL %s did not give a usable answer for %s: %s", zone, ip, error)
+                unchecked.setdefault(zone, error)
+
+    # A zone that answered for one IP but failed for another still counts as unchecked.
+    caveat = ""
+    if unchecked:
+        reasons = "; ".join(f"{zone}: {reason}" for zone, reason in unchecked.items())
+        caveat = f" Could not fully check {len(unchecked)} blacklist(s) ({reasons})."
 
     if listed_on:
         return CheckResult(
             False,
-            f"Mail server IP(s) found on {len(listed_on)} blacklist(s): {', '.join(listed_on)}.",
+            f"Mail server IP(s) found on {len(listed_on)} blacklist(s): {', '.join(listed_on)}.{caveat}",
         )
+
+    checked_zones = [zone for zone in DNSBL_ZONES if zone in answered_zones and zone not in unchecked]
+    if not checked_zones:
+        return CheckResult(False, f"Could not verify blacklist status.{caveat}")
+
     return CheckResult(
         True,
-        f"No listings found across {len(ips)} mail server IP(s) against {len(DNSBL_ZONES)} DNSBL(s) "
-        f"({', '.join(DNSBL_ZONES)}).",
+        f"No listings found across {len(ips)} mail server IP(s) against {len(checked_zones)} DNSBL(s) "
+        f"({', '.join(checked_zones)}).{caveat}",
     )
 
 
