@@ -1,6 +1,6 @@
 # Cold Email Domain Health Checker
 
-**Live demo:** https://cold-email-domain-health-checker.vercel.app
+**Live demo:** https://cold-email-domain-health-checker-eight.vercel.app/
 
 A deliverability audit tool for cold-email sending domains. It checks a
 domain's SPF, DKIM, DMARC, MX and blacklist status and rolls the results into
